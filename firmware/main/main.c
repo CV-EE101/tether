@@ -161,12 +161,36 @@ static bool playback_active;
 static uint8_t playback_id[8];
 static struct ble_npl_event playback_done_event;
 
+/* Finished playbacks waiting to be reported. Each keeps its own ID, so a heartbeat cut short
+ * by the next one is still reported under the right ID. Shared by the LED timer task and the
+ * NimBLE host task. */
+#define DONE_QUEUE_LEN 8
+static uint8_t done_queue[DONE_QUEUE_LEN][8];
+static int done_head, done_count;
+static portMUX_TYPE done_mux = portMUX_INITIALIZER_UNLOCKED;
+
 static void playback_finished(void)
 {
+    bool post = false;
+    taskENTER_CRITICAL(&done_mux);
     if (playback_active) {
         playback_active = false;
-        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &playback_done_event);
+        if (done_count < DONE_QUEUE_LEN) {
+            memcpy(done_queue[(done_head + done_count) % DONE_QUEUE_LEN], playback_id, 8);
+            done_count++;
+        }
+        post = true;
     }
+    taskEXIT_CRITICAL(&done_mux);
+    if (post) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &playback_done_event);
+}
+
+static void playback_start(const uint8_t *id)
+{
+    taskENTER_CRITICAL(&done_mux);
+    memcpy(playback_id, id, 8);
+    playback_active = true;
+    taskEXIT_CRITICAL(&done_mux);
 }
 
 static void led_off_cb(void *arg)
@@ -751,7 +775,20 @@ static void send_play_result(const uint8_t *id, uint8_t outcome)
 
 static void playback_done_cb(struct ble_npl_event *ev)
 {
-    send_play_result(playback_id, OUTCOME_COMPLETED);
+    for (;;) {
+        uint8_t id[8];
+        bool have = false;
+        taskENTER_CRITICAL(&done_mux);
+        if (done_count > 0) {
+            memcpy(id, done_queue[done_head], 8);
+            done_head = (done_head + 1) % DONE_QUEUE_LEN;
+            done_count--;
+            have = true;
+        }
+        taskEXIT_CRITICAL(&done_mux);
+        if (!have) break;
+        send_play_result(id, OUTCOME_COMPLETED);
+    }
 }
 
 /* A fresh Tether alert matched over ANCS (host task). */
@@ -797,9 +834,8 @@ static void handle_play(const uint8_t *cmd, uint16_t len)
     }
     ESP_LOGI(TAG, "PLAY %s pattern %u (%u ms left) -> HEARTBEAT", hex, pattern, remaining);
     history_add(id, OUTCOME_COMPLETED);
-    led_play(PATTERN_HEARTBEAT);
-    memcpy(playback_id, id, 8);
-    playback_active = true;  // reported as completed when the pattern ends
+    led_play(PATTERN_HEARTBEAT);  // reports any heartbeat it interrupts, under that one's ID
+    playback_start(id);           // this one is reported as completed when its pattern ends
 }
 
 static void handle_delivery(const uint8_t *cmd)
