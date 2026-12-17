@@ -1,0 +1,4 @@
+# Bracelet B. Build with the board-B command in the README (separate build folder).
+CONFIG_TETHER_DEVICE_NAME="Tether-B"
+# Blank until B's phone enrolls the Tether web app and its app identifier is observed.
+CONFIG_TETHER_APP_ID=""

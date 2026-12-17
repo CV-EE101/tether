@@ -17,3 +17,4 @@ ios-app/build/
 ios-app/Payload/
 *.ipa
 .DS_Store
+firmware/build_b/

@@ -23,6 +23,17 @@ idf.py build
 idf.py -p COM3 flash monitor --timestamps
 ```
 
+That builds bracelet **A** (`Tether-A`). For bracelet **B** (`Tether-B`), use its own build
+folder so the two never mix (replace COM4 with board B's port):
+
+```
+idf.py -B build_b -D SDKCONFIG=build_b/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.board_b" set-target esp32
+idf.py -B build_b -D SDKCONFIG=build_b/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.board_b" -p COM4 flash monitor --timestamps
+```
+
+Board B starts in calibration mode (LED never blinks for alerts) until its phone's Tether
+app identifier is known; set it in `sdkconfig.board_b`.
+
 Button: GPIO 27 to GND (internal pull-up). LED: GPIO 2, active-high.
 
 LED patterns: one 400 ms flash = Tether alert; two quick blinks = app received your
