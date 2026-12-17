@@ -306,10 +306,12 @@ async function admin(request, env, path) {
   }
 
   if (path === "/api/admin/events" && request.method === "GET") {
+    const asked = parseInt(new URL(request.url).searchParams.get("limit") || "30", 10);
+    const limit = Math.min(200, Math.max(1, Number.isFinite(asked) ? asked : 30));
     const { results } = await env.DB.prepare(
       "SELECT id, sender, recipient, pattern, created_at, expires_at, status, result_at, push_status " +
-      "FROM events ORDER BY created_at DESC LIMIT 30",
-    ).all();
+      "FROM events ORDER BY created_at DESC LIMIT ?",
+    ).bind(limit).all();
     return json({ events: results });
   }
 

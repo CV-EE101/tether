@@ -1,10 +1,13 @@
 // Tether relay: list recent events with outcome and timing. Run from push-server.
 //   node tools/events.mjs              last 30 events
 //   node tools/events.mjs --summary    plus the section 09 numbers for those events
+//   node tools/events.mjs --last 100   how many recent events to include (up to 200)
 import { readFileSync } from "node:fs";
 
 const cfg = JSON.parse(readFileSync("secrets.local.json", "utf8"));
-const res = await fetch(`${cfg.workerUrl}/api/admin/events`, { headers: { authorization: `Bearer ${cfg.adminToken}` } });
+const i = process.argv.indexOf("--last");
+const last = i >= 0 ? Number(process.argv[i + 1]) || 30 : 30;
+const res = await fetch(`${cfg.workerUrl}/api/admin/events?limit=${last}`, { headers: { authorization: `Bearer ${cfg.adminToken}` } });
 if (!res.ok) { console.error(`HTTP ${res.status}`); process.exit(1); }
 const { events } = await res.json();
 if (events.length === 0) { console.log("No events yet."); process.exit(0); }
