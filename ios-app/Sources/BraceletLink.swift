@@ -43,10 +43,34 @@ final class BraceletLink: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        log.add("App started (\(appStateName))")
         central = CBCentralManager(delegate: self, queue: nil, options: [
             CBCentralManagerOptionRestoreIdentifierKey: BraceletLink.restoreID,
             CBCentralManagerOptionShowPowerAlertKey: true,
         ])
+    }
+
+    /// Called whenever the app comes to the foreground: repairs a half-restored link.
+    func refreshIfNeeded() {
+        guard central.state == .poweredOn else { return }
+        if let p = peripheral, p.state == .connected {
+            if !subscribed || commandCharacteristic == nil {
+                log.add("Opened: link up but not listening; looking for the Tether service again")
+                p.discoverServices([BraceletLink.serviceUUID])
+            }
+        } else {
+            reconnect()
+        }
+    }
+
+    /// After a relaunch iOS hands back the peripheral with whatever it had cached.
+    /// Rebuild our references from that cache so nothing waits on a discovery that never runs.
+    private func adoptCachedState(_ p: CBPeripheral) {
+        guard let service = p.services?.first(where: { $0.uuid == BraceletLink.serviceUUID }) else { return }
+        for c in service.characteristics ?? [] {
+            if c.uuid == BraceletLink.eventUUID { subscribed = c.isNotifying }
+            if c.uuid == BraceletLink.commandUUID { commandCharacteristic = c }
+        }
     }
 
     // MARK: - Actions from the screen
@@ -167,7 +191,16 @@ extension BraceletLink: CBCentralManagerDelegate {
         case .poweredOn:
             bluetoothState = "On"
             if let p = peripheral {
-                if p.state != .connected { central.connect(p, options: nil) }
+                if p.state == .connected {
+                    // Restored while already connected: didConnect won't fire again, so
+                    // make sure we are subscribed and know the command characteristic.
+                    linkState = "Connected"
+                    if !subscribed || commandCharacteristic == nil {
+                        p.discoverServices([BraceletLink.serviceUUID])
+                    }
+                } else {
+                    central.connect(p, options: nil)
+                }
             } else {
                 findBracelet()
             }
@@ -189,7 +222,8 @@ extension BraceletLink: CBCentralManagerDelegate {
            let p = restored.first {
             peripheral = p
             p.delegate = self
-            log.add("Relaunched by iOS in the background; bracelet link restored")
+            adoptCachedState(p)
+            log.add("Relaunched by iOS; bracelet \(p.state == .connected ? "connected" : "not connected"), listening: \(subscribed ? "yes" : "no")")
         }
     }
 

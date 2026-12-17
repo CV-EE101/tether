@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var link = BraceletLink.shared
     @ObservedObject private var relay = Relay.shared
     @ObservedObject private var log = EventLog.shared
@@ -84,6 +85,9 @@ struct ContentView: View {
             }
             .navigationTitle("Tether")
             .onChange(of: serverURL) { _, newValue in RelaySettings.serverURL = newValue }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { link.refreshIfNeeded() }
+            }
         }
     }
 
