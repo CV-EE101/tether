@@ -7,7 +7,8 @@ import UIKit
 /// The iPhone already holds a system-level connection to the bracelet (for Apple
 /// notifications). This class attaches the app to that same link, subscribes to the
 /// bracelet's Event characteristic, and asks iOS to keep a pending connection so the
-/// app is woken (or relaunched) in the background when the bracelet sends a press.
+/// app is woken (or relaunched) in the background when the bracelet has something.
+/// Relay work (server calls, receipts) lives in Relay.swift.
 final class BraceletLink: NSObject, ObservableObject {
     static let shared = BraceletLink()
 
@@ -18,9 +19,16 @@ final class BraceletLink: NSObject, ObservableObject {
     private static let restoreID = "io.tether.companion.central"
     private static let savedPeripheralKey = "braceletPeripheralID"
 
-    private static let eventDoublePress: UInt8 = 1
-    private static let commandPlay: UInt8 = 0x01
-    private static let commandAck: UInt8 = 0x02
+    // Board -> app event types
+    private static let eventPress: UInt8 = 1
+    private static let eventCheckPending: UInt8 = 2
+    private static let eventPlayResult: UInt8 = 3
+
+    // App -> board commands
+    static let commandPlay: UInt8 = 0x01
+    static let commandAck: UInt8 = 0x02
+    static let commandRegistered: UInt8 = 0x03
+    static let commandDelivery: UInt8 = 0x04
 
     @Published private(set) var bluetoothState = "Starting"
     @Published private(set) var linkState = "Not connected"
@@ -31,7 +39,6 @@ final class BraceletLink: NSObject, ObservableObject {
     private var peripheral: CBPeripheral?
     private var commandCharacteristic: CBCharacteristic?
     private var lastPressKey = ""
-    private var pressTask: UIBackgroundTaskIdentifier = .invalid
     private let log = EventLog.shared
 
     private override init() {
@@ -62,12 +69,27 @@ final class BraceletLink: NSObject, ObservableObject {
     }
 
     func testFlash() {
-        sendCommand([BraceletLink.commandPlay], label: "Test flash")
+        send([BraceletLink.commandPlay], label: "Test flash")
     }
 
-    // MARK: - Finding and attaching to the bracelet
+    // MARK: - Writing to the bracelet
 
-    private var appStateName: String {
+    var isReady: Bool {
+        guard let p = peripheral else { return false }
+        return p.state == .connected && commandCharacteristic != nil
+    }
+
+    @discardableResult
+    func send(_ bytes: [UInt8], label: String) -> Bool {
+        guard let p = peripheral, p.state == .connected, let c = commandCharacteristic else {
+            log.add("\(label) not sent: bracelet not ready")
+            return false
+        }
+        p.writeValue(Data(bytes), for: c, type: .withResponse)
+        return true
+    }
+
+    var appStateName: String {
         switch UIApplication.shared.applicationState {
         case .active: return "foreground"
         case .inactive: return "inactive"
@@ -75,6 +97,8 @@ final class BraceletLink: NSObject, ObservableObject {
         @unknown default: return "unknown"
         }
     }
+
+    // MARK: - Finding and attaching to the bracelet
 
     private func findBracelet() {
         let connected = central.retrieveConnectedPeripherals(withServices: [BraceletLink.serviceUUID])
@@ -105,52 +129,33 @@ final class BraceletLink: NSObject, ObservableObject {
         central.connect(p, options: nil)
     }
 
-    // MARK: - Presses
+    // MARK: - Events from the bracelet
 
-    private func handlePress(seq: Int, uptimeMs: Int) {
-        let key = "\(seq)-\(uptimeMs)"
-        guard key != lastPressKey else { return }
-        lastPressKey = key
+    private func handleEvent(_ b: [UInt8]) {
+        guard let type = b.first else { return }
+        switch type {
+        case BraceletLink.eventPress where b.count >= 15:
+            let seq = Int(b[1]) | (Int(b[2]) << 8)
+            let uptime = Int(b[3]) | (Int(b[4]) << 8) | (Int(b[5]) << 16) | (Int(b[6]) << 24)
+            let key = "\(seq)-\(uptime)"
+            guard key != lastPressKey else { return }
+            lastPressKey = key
+            let id = Relay.hex(Array(b[7..<15]))
+            let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+            lastPress = "seq \(seq) at \(time) (\(appStateName))"
+            send([BraceletLink.commandAck, UInt8(seq & 0xFF), UInt8((seq >> 8) & 0xFF)], label: "Receipt")
+            Relay.shared.submitPress(id: id, seq: seq)
 
-        let receivedAt = Date()
-        let state = appStateName
-        beginPressTask()
+        case BraceletLink.eventCheckPending:
+            Relay.shared.fetchPending()
 
-        log.add("DOUBLE PRESS seq \(seq) received (\(state))")
-        let time = DateFormatter.localizedString(from: receivedAt, dateStyle: .none, timeStyle: .medium)
-        lastPress = "seq \(seq) at \(time) (\(state))"
+        case BraceletLink.eventPlayResult where b.count >= 10:
+            let id = Relay.hex(Array(b[1..<9]))
+            Relay.shared.reportResult(id: id, outcome: b[9])
 
-        sendCommand([BraceletLink.commandAck, UInt8(seq & 0xFF), UInt8((seq >> 8) & 0xFF)], label: "Receipt")
-
-        ServerClient.logPress(seq: seq, boardUptimeMs: uptimeMs, receivedAt: receivedAt, appState: state) { result in
-            EventLog.shared.add("Press seq \(seq): \(result)")
-            DispatchQueue.main.async {
-                BraceletLink.shared.endPressTask()
-            }
+        default:
+            log.add("Unknown bracelet event \(type) (\(b.count) bytes)")
         }
-    }
-
-    private func beginPressTask() {
-        endPressTask()
-        pressTask = UIApplication.shared.beginBackgroundTask(withName: "tether-press") {
-            BraceletLink.shared.endPressTask()
-        }
-    }
-
-    fileprivate func endPressTask() {
-        if pressTask != .invalid {
-            UIApplication.shared.endBackgroundTask(pressTask)
-            pressTask = .invalid
-        }
-    }
-
-    private func sendCommand(_ bytes: [UInt8], label: String) {
-        guard let p = peripheral, p.state == .connected, let c = commandCharacteristic else {
-            log.add("\(label) not sent: bracelet not ready")
-            return
-        }
-        p.writeValue(Data(bytes), for: c, type: .withResponse)
-        log.add("\(label) sent to bracelet")
     }
 }
 
@@ -220,7 +225,7 @@ extension BraceletLink: CBCentralManagerDelegate {
 extension BraceletLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let service = peripheral.services?.first(where: { $0.uuid == BraceletLink.serviceUUID }) else {
-            log.add("Tether service not found. Flash tether-04, or forget Tether-A in iPhone Bluetooth settings and pair again.")
+            log.add("Tether service not found. Flash current firmware, or forget the bracelet in iPhone Bluetooth settings and pair again.")
             return
         }
         peripheral.discoverCharacteristics([BraceletLink.eventUUID, BraceletLink.commandUUID], for: service)
@@ -241,20 +246,17 @@ extension BraceletLink: CBPeripheralDelegate {
         guard characteristic.uuid == BraceletLink.eventUUID else { return }
         subscribed = characteristic.isNotifying && error == nil
         if subscribed {
-            log.add("Listening for double presses")
+            log.add("Listening to the bracelet")
+            Relay.shared.reconcile()
         } else {
-            log.add("Could not listen for presses: \(error?.localizedDescription ?? "not notifying")")
+            log.add("Could not listen to the bracelet: \(error?.localizedDescription ?? "not notifying")")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard characteristic.uuid == BraceletLink.eventUUID, error == nil,
-              let data = characteristic.value, data.count >= 7 else { return }
-        let b = [UInt8](data)
-        guard b[0] == BraceletLink.eventDoublePress else { return }
-        let seq = Int(b[1]) | (Int(b[2]) << 8)
-        let uptime = Int(b[3]) | (Int(b[4]) << 8) | (Int(b[5]) << 16) | (Int(b[6]) << 24)
-        handlePress(seq: seq, uptimeMs: uptime)
+              let data = characteristic.value, !data.isEmpty else { return }
+        handleEvent([UInt8](data))
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {

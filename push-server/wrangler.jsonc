@@ -1,4 +1,4 @@
-// Tether Phase 1, checkpoint 02: quiet Web Push to one iPhone.
+// Tether Phase 1 relay: Home Screen web app, quiet Web Push and the A/B event relay.
 // Deploys as its own Worker on workers.dev. It has no routes, so it never
 // touches any domain or DNS record already on the Cloudflare account.
 {
@@ -10,6 +10,14 @@
     "directory": "./public",
     "binding": "ASSETS"
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tether-db",
+      "database_id": "PASTE_D1_DATABASE_ID_HERE",
+      "migrations_dir": "migrations"
+    }
+  ],
   "kv_namespaces": [
     {
       "binding": "TETHER_KV",

@@ -2,10 +2,13 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject private var link = BraceletLink.shared
+    @ObservedObject private var relay = Relay.shared
     @ObservedObject private var log = EventLog.shared
-    @State private var serverURL = ServerSettings.url
-    @State private var token = ServerSettings.token
-    @State private var saved = false
+    @State private var serverURL = RelaySettings.serverURL
+    @State private var pairingCode = ""
+    @State private var pairingMessage = ""
+    @State private var paired = RelaySettings.isPaired
+    @State private var deviceId = RelaySettings.deviceId
 
     var body: some View {
         NavigationStack {
@@ -13,29 +16,53 @@ struct ContentView: View {
                 Section("Bracelet") {
                     row("Bluetooth", link.bluetoothState)
                     row("Link", link.linkState)
-                    row("Double press", link.subscribed ? "Live" : "Not listening")
+                    row("Listening", link.subscribed ? "Yes" : "No")
                     row("Last press", link.lastPress)
+                    row("Last send", relay.lastDelivery)
                     Button("Reconnect") { link.reconnect() }
                     Button("Test flash on bracelet") { link.testFlash() }
                 }
 
-                Section("App expiry") {
-                    Text(ExpiryWatch.shared.summary)
-                }
-
-                Section("Server (press test)") {
+                Section {
                     TextField("https://tether-test.example.workers.dev", text: $serverURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    SecureField("App token", text: $token)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                    Button(saved ? "Saved" : "Save") {
-                        ServerSettings.url = serverURL
-                        ServerSettings.token = token
-                        saved = true
+                        .onSubmit { RelaySettings.serverURL = serverURL }
+                    if paired {
+                        row("Paired as", "Bracelet \(deviceId)")
+                        Button("Forget pairing", role: .destructive) {
+                            relay.forgetPairing()
+                            paired = false
+                            deviceId = ""
+                        }
+                    } else {
+                        TextField("One-time pairing code", text: $pairingCode)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        Button("Pair") {
+                            RelaySettings.serverURL = serverURL
+                            pairingMessage = "Pairing..."
+                            relay.pair(code: pairingCode) { message in
+                                pairingMessage = message
+                                paired = RelaySettings.isPaired
+                                deviceId = RelaySettings.deviceId
+                                if paired { pairingCode = "" }
+                            }
+                        }
+                        .disabled(pairingCode.count < 10 || serverURL.isEmpty)
                     }
+                    if !pairingMessage.isEmpty {
+                        Text(pairingMessage).font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text("Don't swipe Tether away in the app switcher: iOS then stops waking it for the bracelet until you open it again.")
+                }
+
+                Section("App expiry") {
+                    Text(ExpiryWatch.shared.summary)
                 }
 
                 Section {
@@ -56,8 +83,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Tether")
-            .onChange(of: serverURL) { _, _ in saved = false }
-            .onChange(of: token) { _, _ in saved = false }
+            .onChange(of: serverURL) { _, newValue in RelaySettings.serverURL = newValue }
         }
     }
 

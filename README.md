@@ -36,19 +36,37 @@ app identifier is known; set it in `sdkconfig.board_b`.
 
 Button: GPIO 27 to GND (internal pull-up). LED: GPIO 2, active-high.
 
-LED patterns: one 400 ms flash = Tether alert; two quick blinks = app received your
-double press; long flash = app asked to play; three fast blinks = press not delivered.
+LED patterns (firmware tether-05):
 
-## Push server
+| Pattern | Meaning |
+|---|---|
+| one quick tick | the server accepted your double press |
+| lub-dub (short, long) | a heartbeat from your partner arrived |
+| three blinks | your partner's bracelet played your heartbeat |
+| fast flicker | your press could not be delivered |
+| one long flash / three short | mute on / mute off (hold the button 1.5 s) |
 
-From a regular PowerShell window in `push-server/` (needs your existing `secrets.local.json`):
+## Push server (relay)
+
+From a regular PowerShell window in `push-server/` (needs your existing `secrets.local.json`).
+One-time setup:
 
 ```
 npm install
+npx wrangler d1 create tether-db                    # copy the database_id into wrangler.jsonc
+npx wrangler d1 migrations apply tether-db --remote
+node tools/setup-relay.mjs                          # uploads the VAPID private key as a Worker secret
 npx wrangler deploy
-node tools/send.mjs T01          # quiet test alert to the enrolled iPhone
-node tools/setup-app-token.mjs   # one time: token for the companion app
-node tools/presses.mjs           # what the companion app reported
+```
+
+Devices (codes last 30 minutes; type them on the phone, never share them):
+
+```
+node tools/device.mjs create A --partner A   # one-phone loopback test: A sends to itself
+node tools/device.mjs create A --partner B   # real pair (run for B too, with --partner A)
+node tools/device.mjs import-web A           # reuse the web app already enrolled on this phone
+node tools/device.mjs list
+node tools/events.mjs                        # last 30 events with outcome and timing
 ```
 
 `secrets.local.json` stays on your PC. It is in `.gitignore`; never commit it.

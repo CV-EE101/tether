@@ -20,6 +20,7 @@
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "esp_app_desc.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
@@ -127,6 +128,7 @@ static void advertise(void);
 static int gap_event(struct ble_gap_event *event, void *arg);
 static void start_discovery(void);
 static void send_next_request(void);
+static void tether_alert_matched(uint32_t uid);
 
 /* ---------- LED ---------- */
 
@@ -141,14 +143,31 @@ static void led_set(bool on)
     gpio_set_level((gpio_num_t)CONFIG_TETHER_LED_GPIO, on ? LED_ON_LEVEL : !LED_ON_LEVEL);
 }
 
-/* LED patterns: durations in ms, alternating on/off starting with on, 0-terminated. */
-static const uint16_t PATTERN_HEARTBEAT[] = { 400, 0 };            // Tether alert (inbound)
-static const uint16_t PATTERN_APP_ACK[]   = { 120, 120, 120, 0 };  // app received the press
-static const uint16_t PATTERN_PLAY[]      = { 700, 0 };            // app asked to play
-static const uint16_t PATTERN_NO_APP[]    = { 60, 90, 60, 90, 60, 0 };  // press not delivered
+/* LED patterns: durations in ms, alternating on/off starting with on, 0-terminated.
+ * Separate patterns for local registration, remote playback and confirmed delivery. */
+static const uint16_t PATTERN_HEARTBEAT[]  = { 150, 150, 350, 0 };            // heartbeat arrived (lub-dub)
+static const uint16_t PATTERN_REGISTERED[] = { 60, 0 };                       // server accepted your press
+static const uint16_t PATTERN_CONFIRMED[]  = { 120, 120, 120, 120, 120, 0 };  // partner's bracelet played it
+static const uint16_t PATTERN_FAILED[]     = { 50, 50, 50, 50, 50, 50, 50, 50, 50, 0 };  // not delivered
+static const uint16_t PATTERN_TEST[]       = { 700, 0 };                      // test flash from the app
+static const uint16_t PATTERN_MUTE_ON[]    = { 900, 0 };
+static const uint16_t PATTERN_MUTE_OFF[]   = { 100, 100, 100, 0 };
 
 static const uint16_t *led_pattern;
 static int led_step;
+
+/* Playback tracking: a relayed heartbeat reports "completed" once its pattern has run. */
+static bool playback_active;
+static uint8_t playback_id[8];
+static struct ble_npl_event playback_done_event;
+
+static void playback_finished(void)
+{
+    if (playback_active) {
+        playback_active = false;
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &playback_done_event);
+    }
+}
 
 static void led_off_cb(void *arg)
 {
@@ -158,6 +177,7 @@ static void led_off_cb(void *arg)
     if (ms == 0) {
         led_pattern = NULL;
         led_set(false);
+        playback_finished();
         return;
     }
     led_set((led_step % 2) == 0);
@@ -167,6 +187,7 @@ static void led_off_cb(void *arg)
 static void led_play(const uint16_t *pattern)
 {
     esp_timer_stop(led_timer);
+    playback_finished();  // a heartbeat cut short by another pattern still counts as played
     led_pattern = pattern;
     led_step = 0;
     led_set(true);
@@ -328,8 +349,8 @@ static void handle_app_identifier(uint32_t uid, const uint8_t *val, uint16_t len
     if (want[0] == '\0') {
         ESP_LOGI(TAG, "APPID uid=%" PRIu32 " app=%s -> calibration mode, LED off", uid, app);
     } else if (len == strlen(want) && memcmp(val, want, len) == 0) {
-        ESP_LOGI(TAG, "APPID uid=%" PRIu32 " app=%s -> TETHER MATCH, LED FLASH", uid, app);
-        led_flash_once();
+        ESP_LOGI(TAG, "APPID uid=%" PRIu32 " app=%s -> TETHER MATCH", uid, app);
+        tether_alert_matched(uid);
     } else {
         ESP_LOGI(TAG, "APPID uid=%" PRIu32 " app=%s -> not Tether, LED off", uid, app);
     }
@@ -625,11 +646,19 @@ static void start_discovery(void)
 
 /* ---------- Tether service (board <-> companion app) ----------
  *
- * Service 8F2C1000-4B6E-4E1A-9D3F-6A2B5C7D0E11
- *   Event   8F2C1001-...  read/notify, encrypted: [type u8][seq u16 LE][uptime ms u32 LE]
- *           type 1 = double press
- *   Command 8F2C1002-...  write, encrypted: 0x01 play heartbeat, 0x02 app received press
- * Only the bonded, encrypted phone can read, subscribe or write.
+ * Service 8F2C1000-4B6E-4E1A-9D3F-6A2B5C7D0E11, encrypted access only (bonded phone).
+ *
+ * Event 8F2C1001-... (read/notify), board -> app:
+ *   [1][seq u16][uptime ms u32][event id 8]  double press: please submit this event
+ *   [2][ANCS uid u32]                        a Tether alert arrived: please check pending work
+ *   [3][event id 8][outcome u8]              playback result: 1 completed, 2 muted, 3 expired, 4 duplicate
+ *
+ * Command 8F2C1002-... (write with response), app -> board:
+ *   [0x01]                                   test flash
+ *   [0x01][event id 8][pattern u8][remaining ms u16]   play a relayed heartbeat
+ *   [0x02][seq u16]                          app received the press (log only)
+ *   [0x03][seq u16]                          server accepted the press (one quick tick)
+ *   [0x04][event id 8][status u8]            delivery: 1 confirmed, 2 failed, 3 unconfirmed, 4 muted
  */
 
 static const ble_uuid128_t UUID_TETHER_SVC = BLE_UUID128_INIT(
@@ -639,40 +668,200 @@ static const ble_uuid128_t UUID_TETHER_EVT = BLE_UUID128_INIT(
 static const ble_uuid128_t UUID_TETHER_CMD = BLE_UUID128_INIT(
     0x11, 0x0E, 0x7D, 0x5C, 0x2B, 0x6A, 0x3F, 0x9D, 0x1A, 0x4E, 0x6E, 0x4B, 0x02, 0x10, 0x2C, 0x8F);
 
-#define EVT_TYPE_DOUBLE_PRESS 1
-#define CMD_PLAY_HEARTBEAT    0x01
-#define CMD_APP_ACK           0x02
+#define EVT_PRESS          1
+#define EVT_CHECK_PENDING  2
+#define EVT_PLAY_RESULT    3
+
+#define CMD_PLAY           0x01
+#define CMD_APP_ACK        0x02
+#define CMD_REGISTERED     0x03
+#define CMD_DELIVERY       0x04
+
+#define OUTCOME_COMPLETED  1
+#define OUTCOME_MUTED      2
+#define OUTCOME_EXPIRED    3
+#define OUTCOME_DUPLICATE  4
+
+#define DELIVERY_CONFIRMED   1
+#define DELIVERY_FAILED      2
+#define DELIVERY_UNCONFIRMED 3
+#define DELIVERY_MUTED       4
 
 static uint16_t tether_evt_handle;
 static bool tether_subscribed;
+static bool muted;
 static uint16_t press_seq;
-static uint8_t last_event[7];
+static uint8_t last_event[16];
+static uint16_t last_event_len;
+
+/* Bounded history of relayed event IDs already handled, kept across brief disconnects. */
+#define HISTORY_LEN 16
+static uint8_t history[HISTORY_LEN][8];
+static uint8_t history_outcome[HISTORY_LEN];
+static int history_next, history_count;
+
+static int history_find(const uint8_t *id)
+{
+    for (int i = 0; i < history_count; i++) {
+        if (memcmp(history[i], id, 8) == 0) return i;
+    }
+    return -1;
+}
+
+static void history_add(const uint8_t *id, uint8_t outcome)
+{
+    memcpy(history[history_next], id, 8);
+    history_outcome[history_next] = outcome;
+    history_next = (history_next + 1) % HISTORY_LEN;
+    if (history_count < HISTORY_LEN) history_count++;
+}
+
+static void id_hex(const uint8_t *id, char *out)
+{
+    for (int i = 0; i < 8; i++) sprintf(&out[i * 2], "%02x", id[i]);
+    out[16] = '\0';
+}
+
+/* Host-task only. Sends one Event notification to the subscribed app. */
+static bool notify_app(const uint8_t *buf, uint16_t len)
+{
+    if (!s.connected || !s.encrypted || !tether_subscribed) return false;
+    memcpy(last_event, buf, len);
+    last_event_len = len;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, len);
+    if (om == NULL) return false;
+    return ble_gatts_notify_custom(s.conn, tether_evt_handle, om) == 0;
+}
+
+static void send_play_result(const uint8_t *id, uint8_t outcome)
+{
+    uint8_t msg[10];
+    msg[0] = EVT_PLAY_RESULT;
+    memcpy(&msg[1], id, 8);
+    msg[9] = outcome;
+    char hex[17];
+    id_hex(id, hex);
+    static const char *names[] = { "?", "completed", "muted", "expired", "duplicate" };
+    if (notify_app(msg, sizeof(msg))) {
+        ESP_LOGI(TAG, "RESULT %s %s -> app", hex, outcome <= 4 ? names[outcome] : "?");
+    } else {
+        ESP_LOGW(TAG, "RESULT %s %s could not reach the app", hex, outcome <= 4 ? names[outcome] : "?");
+    }
+}
+
+static void playback_done_cb(struct ble_npl_event *ev)
+{
+    send_play_result(playback_id, OUTCOME_COMPLETED);
+}
+
+/* A fresh Tether alert matched over ANCS (host task). */
+static void tether_alert_matched(uint32_t uid)
+{
+    uint8_t msg[5] = { EVT_CHECK_PENDING, (uint8_t)uid, (uint8_t)(uid >> 8), (uint8_t)(uid >> 16), (uint8_t)(uid >> 24) };
+    if (notify_app(msg, sizeof(msg))) {
+        ESP_LOGI(TAG, "  -> asked the app to fetch pending heartbeats");
+    } else if (muted) {
+        ESP_LOGI(TAG, "  -> no app and muted: nothing played");
+    } else {
+        // Fallback so an expired or closed app still gives a heartbeat (no receipt is possible).
+        ESP_LOGW(TAG, "  -> app not listening: playing locally, sender will see 'unconfirmed'");
+        led_flash_once();
+    }
+}
+
+static void handle_play(const uint8_t *cmd, uint16_t len)
+{
+    const uint8_t *id = &cmd[1];
+    uint8_t pattern = cmd[9];
+    uint16_t remaining = (uint16_t)(cmd[10] | (cmd[11] << 8));
+    char hex[17];
+    id_hex(id, hex);
+
+    int h = history_find(id);
+    if (h >= 0) {
+        ESP_LOGI(TAG, "PLAY %s already handled -> not played again", hex);
+        send_play_result(id, OUTCOME_DUPLICATE);
+        return;
+    }
+    if (remaining == 0) {
+        ESP_LOGI(TAG, "PLAY %s expired -> not played", hex);
+        history_add(id, OUTCOME_EXPIRED);
+        send_play_result(id, OUTCOME_EXPIRED);
+        return;
+    }
+    if (muted) {
+        ESP_LOGI(TAG, "PLAY %s while muted -> consumed without playing", hex);
+        history_add(id, OUTCOME_MUTED);
+        send_play_result(id, OUTCOME_MUTED);
+        return;
+    }
+    ESP_LOGI(TAG, "PLAY %s pattern %u (%u ms left) -> HEARTBEAT", hex, pattern, remaining);
+    history_add(id, OUTCOME_COMPLETED);
+    led_play(PATTERN_HEARTBEAT);
+    memcpy(playback_id, id, 8);
+    playback_active = true;  // reported as completed when the pattern ends
+}
+
+static void handle_delivery(const uint8_t *cmd)
+{
+    char hex[17];
+    id_hex(&cmd[1], hex);
+    switch (cmd[9]) {
+    case DELIVERY_CONFIRMED:
+        ESP_LOGI(TAG, "DELIVERY %s confirmed -> three blinks", hex);
+        led_play(PATTERN_CONFIRMED);
+        break;
+    case DELIVERY_FAILED:
+        ESP_LOGW(TAG, "DELIVERY %s failed -> fast flicker", hex);
+        led_play(PATTERN_FAILED);
+        break;
+    case DELIVERY_MUTED:
+        ESP_LOGI(TAG, "DELIVERY %s: partner is muted (no success shown)", hex);
+        break;
+    default:
+        ESP_LOGI(TAG, "DELIVERY %s unconfirmed (no receipt in time)", hex);
+        break;
+    }
+}
 
 static int tether_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        return os_mbuf_append(ctxt->om, last_event, sizeof(last_event)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        return os_mbuf_append(ctxt->om, last_event, last_event_len) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
-    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        uint8_t cmd[8];
-        uint16_t len = 0;
-        if (ble_hs_mbuf_to_flat(ctxt->om, cmd, sizeof(cmd), &len) != 0 || len < 1) {
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+
+    uint8_t cmd[16];
+    uint16_t len = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, cmd, sizeof(cmd), &len) != 0 || len < 1) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    switch (cmd[0]) {
+    case CMD_PLAY:
+        if (len == 1) {
+            ESP_LOGI(TAG, "APP test flash");
+            led_play(PATTERN_TEST);
+        } else if (len >= 12) {
+            handle_play(cmd, len);
+        } else {
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
-        if (cmd[0] == CMD_APP_ACK) {
-            uint16_t seq = len >= 3 ? (uint16_t)(cmd[1] | (cmd[2] << 8)) : 0;
-            ESP_LOGI(TAG, "APP ACK for press seq=%u -> LED double blink", seq);
-            led_play(PATTERN_APP_ACK);
-        } else if (cmd[0] == CMD_PLAY_HEARTBEAT) {
-            ESP_LOGI(TAG, "APP PLAY command -> LED long flash");
-            led_play(PATTERN_PLAY);
-        } else {
-            ESP_LOGW(TAG, "Unknown app command 0x%02X", cmd[0]);
-            return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
-        }
         return 0;
+    case CMD_APP_ACK:
+        ESP_LOGI(TAG, "App received press seq=%u", len >= 3 ? (unsigned)(cmd[1] | (cmd[2] << 8)) : 0u);
+        return 0;
+    case CMD_REGISTERED:
+        ESP_LOGI(TAG, "Server accepted press seq=%u -> quick tick", len >= 3 ? (unsigned)(cmd[1] | (cmd[2] << 8)) : 0u);
+        led_play(PATTERN_REGISTERED);
+        return 0;
+    case CMD_DELIVERY:
+        if (len < 10) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        handle_delivery(cmd);
+        return 0;
+    default:
+        ESP_LOGW(TAG, "Unknown app command 0x%02X", cmd[0]);
+        return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
     }
-    return BLE_ATT_ERR_UNLIKELY;
 }
 
 static const struct ble_gatt_svc_def tether_svcs[] = {
@@ -697,43 +886,54 @@ static const struct ble_gatt_svc_def tether_svcs[] = {
     { 0 },
 };
 
-/* Runs in the NimBLE host task (posted from the button task). */
+/* Gestures from the button task, handled in the NimBLE host task. */
 static struct ble_npl_event press_event;
+static struct ble_npl_event mute_event;
 
 static void press_event_cb(struct ble_npl_event *ev)
 {
     press_seq++;
     uint32_t up = (uint32_t)(esp_timer_get_time() / 1000);
-    last_event[0] = EVT_TYPE_DOUBLE_PRESS;
-    last_event[1] = (uint8_t)(press_seq & 0xFF);
-    last_event[2] = (uint8_t)(press_seq >> 8);
-    last_event[3] = (uint8_t)(up & 0xFF);
-    last_event[4] = (uint8_t)((up >> 8) & 0xFF);
-    last_event[5] = (uint8_t)((up >> 16) & 0xFF);
-    last_event[6] = (uint8_t)((up >> 24) & 0xFF);
+    uint8_t msg[15];
+    msg[0] = EVT_PRESS;
+    msg[1] = (uint8_t)(press_seq & 0xFF);
+    msg[2] = (uint8_t)(press_seq >> 8);
+    msg[3] = (uint8_t)(up & 0xFF);
+    msg[4] = (uint8_t)((up >> 8) & 0xFF);
+    msg[5] = (uint8_t)((up >> 16) & 0xFF);
+    msg[6] = (uint8_t)((up >> 24) & 0xFF);
+    esp_fill_random(&msg[7], 8);  // the event ID: retries reuse it
+    char hex[17];
+    id_hex(&msg[7], hex);
 
     if (!s.connected || !s.encrypted || !tether_subscribed) {
-        ESP_LOGW(TAG, "DOUBLE PRESS seq=%u NOT DELIVERED: %s -> LED triple blink", press_seq,
+        ESP_LOGW(TAG, "DOUBLE PRESS seq=%u id=%s NOT DELIVERED: %s -> fast flicker", press_seq, hex,
                  !s.connected ? "no phone connected" : !s.encrypted ? "link not encrypted" :
                  "companion app not subscribed");
-        led_play(PATTERN_NO_APP);
+        led_play(PATTERN_FAILED);
         return;
     }
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(last_event, sizeof(last_event));
-    int rc = om ? ble_gatts_notify_custom(s.conn, tether_evt_handle, om) : BLE_HS_ENOMEM;
-    if (rc == 0) {
-        ESP_LOGI(TAG, "DOUBLE PRESS seq=%u sent to companion app; waiting for ACK", press_seq);
+    if (notify_app(msg, sizeof(msg))) {
+        ESP_LOGI(TAG, "DOUBLE PRESS seq=%u id=%s -> app", press_seq, hex);
     } else {
-        ESP_LOGW(TAG, "DOUBLE PRESS seq=%u notify failed rc=%d -> LED triple blink", press_seq, rc);
-        led_play(PATTERN_NO_APP);
+        ESP_LOGW(TAG, "DOUBLE PRESS seq=%u notify failed -> fast flicker", press_seq);
+        led_play(PATTERN_FAILED);
     }
 }
 
-/* Button: active-low with internal pull-up. Debounced polling; two presses within
- * DOUBLE_WINDOW_MS make a double press. Every debounced edge is logged so wiring can
- * be checked. */
+static void mute_event_cb(struct ble_npl_event *ev)
+{
+    muted = !muted;
+    ESP_LOGI(TAG, "MUTE %s", muted ? "ON (heartbeats are consumed without playing)" : "OFF");
+    led_play(muted ? PATTERN_MUTE_ON : PATTERN_MUTE_OFF);
+}
+
+/* Button: active-low with internal pull-up, debounced polling.
+ * Two presses within DOUBLE_WINDOW_MS = heartbeat. Hold for LONG_PRESS_MS = toggle mute.
+ * Every debounced edge is logged so wiring can be checked. */
 #define DEBOUNCE_MS       30
 #define DOUBLE_WINDOW_MS  600
+#define LONG_PRESS_MS     1500
 #define POLL_MS           10
 
 static void button_task(void *arg)
@@ -743,9 +943,12 @@ static void button_task(void *arg)
     int same_ms = 0;
     bool last_raw = false;
     int64_t first_press_ms = -1;
+    int64_t down_since_ms = -1;
+    bool long_fired = false;
 
     for (;;) {
         bool raw = gpio_get_level(pin) == 0;
+        int64_t now = esp_timer_get_time() / 1000;
         if (raw == last_raw) {
             same_ms += POLL_MS;
         } else {
@@ -754,19 +957,27 @@ static void button_task(void *arg)
         }
         if (same_ms >= DEBOUNCE_MS && raw != stable_down) {
             stable_down = raw;
-            int64_t now = esp_timer_get_time() / 1000;
             ESP_LOGI(TAG, "BUTTON %s", stable_down ? "down" : "up");
             if (stable_down) {
+                down_since_ms = now;
+                long_fired = false;
                 if (first_press_ms >= 0 && now - first_press_ms <= DOUBLE_WINDOW_MS) {
                     first_press_ms = -1;
                     ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &press_event);
                 } else {
                     first_press_ms = now;
                 }
+            } else {
+                down_since_ms = -1;
             }
         }
-        if (first_press_ms >= 0 && (esp_timer_get_time() / 1000) - first_press_ms > DOUBLE_WINDOW_MS) {
-            ESP_LOGI(TAG, "Single press (ignored; double press sends a heartbeat)");
+        if (stable_down && !long_fired && down_since_ms >= 0 && now - down_since_ms >= LONG_PRESS_MS) {
+            long_fired = true;
+            first_press_ms = -1;  // a hold is never the first half of a double press
+            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &mute_event);
+        }
+        if (first_press_ms >= 0 && !stable_down && now - first_press_ms > DOUBLE_WINDOW_MS) {
+            ESP_LOGI(TAG, "Single press (ignored; double press sends a heartbeat, hold to mute)");
             first_press_ms = -1;
         }
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -1013,12 +1224,14 @@ void app_main(void)
     ble_store_config_init();
 
     ble_npl_event_init(&press_event, press_event_cb, NULL);
+    ble_npl_event_init(&mute_event, mute_event_cb, NULL);
+    ble_npl_event_init(&playback_done_event, playback_done_cb, NULL);
 
     ble_npl_callout_init(&req_timeout, nimble_port_get_dflt_eventq(), req_timeout_cb, NULL);
     reset_session();
 
     nimble_port_freertos_init(host_task);
     xTaskCreate(button_task, "button", 3072, NULL, 5, NULL);
-    ESP_LOGI(TAG, "Button on GPIO %d (to GND). Double press within %d ms sends a heartbeat.",
+    ESP_LOGI(TAG, "Button on GPIO %d (to GND). Double press within %d ms sends a heartbeat; hold 1.5 s to mute.",
              CONFIG_TETHER_BUTTON_GPIO, DOUBLE_WINDOW_MS);
 }
