@@ -44,7 +44,8 @@ final class BraceletLink: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        log.add("App started (\(appStateName))")
+        // The launch reason shows in the next lines ("Relaunched by iOS" = background relaunch).
+        log.add("App started")
         central = CBCentralManager(delegate: self, queue: nil, options: [
             CBCentralManagerOptionRestoreIdentifierKey: BraceletLink.restoreID,
             CBCentralManagerOptionShowPowerAlertKey: true,

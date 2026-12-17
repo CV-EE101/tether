@@ -45,14 +45,23 @@ enum Keychain {
 }
 
 enum RelaySettings {
+    /// This project's relay. Used when nothing has been saved yet, so a fresh install
+    /// only needs a pairing code.
+    static let defaultServerURL = "https://tether-test.colejvalenti04.workers.dev"
+
+    // Pairing details live in the Keychain, which normally survives reinstalling the app
+    // (when iOS sees it as the same app). UserDefaults does not.
     static var serverURL: String {
-        get { UserDefaults.standard.string(forKey: "serverURL") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "serverURL") }
+        get { Keychain.get("serverURL") ?? UserDefaults.standard.string(forKey: "serverURL") ?? defaultServerURL }
+        set { Keychain.set(newValue, for: "serverURL") }
     }
 
     static var deviceId: String {
-        get { UserDefaults.standard.string(forKey: "deviceId") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "deviceId") }
+        get { Keychain.get("deviceId") ?? UserDefaults.standard.string(forKey: "deviceId") ?? "" }
+        set {
+            if newValue.isEmpty { Keychain.delete("deviceId") } else { Keychain.set(newValue, for: "deviceId") }
+            UserDefaults.standard.removeObject(forKey: "deviceId")
+        }
     }
 
     static var token: String? {
