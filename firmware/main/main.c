@@ -133,6 +133,7 @@ static int gap_event(struct ble_gap_event *event, void *arg);
 static void start_discovery(void);
 static void retry_discovery_later(const char *why);
 static void schedule_app_check(void);
+static void arm_app_kick(const char *why);
 static void send_next_request(void);
 static void tether_alert_matched(uint32_t uid);
 
@@ -448,6 +449,7 @@ static bool in_replay_burst(void)
             ESP_LOGW(TAG, "Notification replay burst (iPhone unlocked after a restart?): ignoring until quiet");
             q_head = q_count = 0;   // drop lookups queued from the start of the burst
             burst_ignored = 0;
+            arm_app_kick("iPhone unlocked");
         }
         burst_quiet_until_ms = now + BURST_QUIET_MS;
     }
@@ -804,18 +806,31 @@ static bool app_alive;           /* the app said hello on this connection */
  * and reconnected before its first unlock, so iOS could not relaunch the app), drop the link
  * once so the iPhone reconnects now that it is unlocked; that reconnect relaunches the app. */
 #define APP_CHECK_MS       10000
-#define KICK_MIN_GAP_MS    (10 * 60 * 1000)
+#define KICK_MIN_GAP_MS    30000
 static struct ble_npl_callout app_check_co;
 static int64_t last_kick_ms = -KICK_MIN_GAP_MS;
+/* One reconnect is allowed per unlock signal (Service Changed from the iPhone, or the
+ * notification replay at the first unlock), so a reconnect spent while the iPhone was still
+ * locked doesn't use up the one that matters. Never more than once per KICK_MIN_GAP_MS. */
+static bool kick_armed = true;
+
+static void arm_app_kick(const char *why)
+{
+    if (app_alive) return;
+    if (!kick_armed) ESP_LOGI(TAG, "%s: may reconnect once more if the app doesn't attach", why);
+    kick_armed = true;
+    schedule_app_check();
+}
 
 static void kick_for_app(const char *why)
 {
     int64_t now = esp_timer_get_time() / 1000;
     if (!s.connected) return;
-    if (now - last_kick_ms < KICK_MIN_GAP_MS) {
-        ESP_LOGI(TAG, "%s; already reconnected recently, waiting for the app to be opened", why);
+    if (!kick_armed || now - last_kick_ms < KICK_MIN_GAP_MS) {
+        ESP_LOGI(TAG, "%s; waiting for the iPhone to unlock or for the app to be opened", why);
         return;
     }
+    kick_armed = false;
     last_kick_ms = now;
     ESP_LOGW(TAG, "%s: reconnecting once so iOS can relaunch the companion app", why);
     ble_gap_terminate(s.conn, BLE_ERR_REM_USER_CONN_TERM);
@@ -1277,6 +1292,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             // Debounce: repeated indications just push the restart back. Until then the old
             // handles may be stale, so stop acting on ANCS events.
             ESP_LOGI(TAG, "Service Changed indication: rediscovering ANCS in 1 s");
+            arm_app_kick("iPhone services changed");
             s.armed = false;
             ancs_retries = 0;
             ble_npl_callout_reset(&rediscover_co, ble_npl_time_ms_to_ticks32(1000));

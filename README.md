@@ -36,7 +36,7 @@ app identifier is known; set it in `sdkconfig.board_b`.
 
 Button: GPIO 27 to GND (internal pull-up). LED: GPIO 2, active-high.
 
-Button and LED (firmware tether-10, app 0.2.2 or later):
+Button and LED (firmware tether-11, app 0.2.3 or later):
 
 | Pattern | Meaning |
 |---|---|

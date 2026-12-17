@@ -13,7 +13,7 @@ final class Relay: ObservableObject {
     @Published private(set) var lastDelivery = "Nothing sent yet"
 
     private let log = EventLog.shared
-    private let senderWindow: TimeInterval = 10
+    private let senderWindow: TimeInterval = 15
     private let unconfirmedKey = "unconfirmedEventIDs"
 
     // Receiving work in progress: event IDs waiting for a playback result.
