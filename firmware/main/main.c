@@ -123,11 +123,15 @@ static uint8_t ds_buf[512];
 static uint16_t ds_len;
 
 static struct ble_npl_callout req_timeout;
+static struct ble_npl_callout rediscover_co;  /* debounced ANCS rediscovery and retries */
+static int ancs_retries;
+#define ANCS_MAX_RETRIES 20
 static esp_timer_handle_t led_timer;
 
 static void advertise(void);
 static int gap_event(struct ble_gap_event *event, void *arg);
 static void start_discovery(void);
+static void retry_discovery_later(const char *why);
 static void send_next_request(void);
 static void tether_alert_matched(uint32_t uid);
 
@@ -269,6 +273,8 @@ static void reset_session(void)
     seen_next = seen_count = 0;
     ds_len = 0;
     ble_npl_callout_stop(&req_timeout);
+    ble_npl_callout_stop(&rediscover_co);
+    ancs_retries = 0;
 }
 
 static void reset_ancs_handles(void)
@@ -547,8 +553,7 @@ static void next_step(void)
     switch (s.step) {
     case STEP_DISC_ANCS_SVC:
         if (s.ancs_start == 0) {
-            ESP_LOGW(TAG, "ANCS not found yet. Accept notification sharing on the iPhone; "
-                          "discovery repeats when iOS reports a service change.");
+            ESP_LOGW(TAG, "ANCS not found on this pass");
             s.step = STEP_DISC_GATT_SVC;
             rc = ble_gattc_disc_svc_by_uuid(s.conn, BLE_UUID16_DECLARE(GATT_SVC_UUID16), svc_cb, NULL);
             break;
@@ -605,8 +610,7 @@ static void next_step(void)
     case STEP_SUB_SC:
         if (s.ds_val == 0 || s.ns_val == 0 || s.cp_val == 0) {
             s.step = STEP_IDLE;
-            ESP_LOGW(TAG, "Waiting for ANCS. If no sharing prompt appeared, check "
-                          "Settings > Bluetooth > Tether-A (i) > Share System Notifications.");
+            retry_discovery_later("ANCS not available yet (the iPhone may still be locked after a restart)");
             return;
         }
         s.step = STEP_DISC_DS_DSC;
@@ -619,8 +623,8 @@ static void next_step(void)
             write_cccd(s.ds_cccd, 0x0001, "ANCS Data Source");
             return;
         }
-        ESP_LOGW(TAG, "Data Source descriptor not found");
         s.step = STEP_IDLE;
+        retry_discovery_later("Data Source descriptor not found");
         return;
 
     case STEP_SUB_DS:
@@ -634,13 +638,14 @@ static void next_step(void)
             write_cccd(s.ns_cccd, 0x0001, "ANCS Notification Source");
             return;
         }
-        ESP_LOGW(TAG, "Notification Source descriptor not found");
         s.step = STEP_IDLE;
+        retry_discovery_later("Notification Source descriptor not found");
         return;
 
     case STEP_SUB_NS:
         s.step = STEP_READY;
         s.armed = true;
+        ancs_retries = 0;
         ESP_LOGI(TAG, "READY: ANCS subscribed and armed. Pre-existing notifications are ignored.");
         ESP_LOGI(TAG, "Mode: %s", CONFIG_TETHER_APP_ID[0] ? "match Tether app identifier" :
                                   "calibration (LED never blinks)");
@@ -653,6 +658,7 @@ static void next_step(void)
     if (rc != 0) {
         ESP_LOGW(TAG, "GATT procedure failed to start (step %d, rc=%d)", s.step, rc);
         s.step = STEP_IDLE;
+        retry_discovery_later("discovery step failed");
     }
 }
 
@@ -666,7 +672,36 @@ static void start_discovery(void)
     if (rc != 0) {
         ESP_LOGW(TAG, "Could not start ANCS discovery rc=%d", rc);
         s.step = STEP_IDLE;
+        retry_discovery_later("could not start discovery");
     }
+}
+
+/* Runs in the host task. Never starts while another discovery is in flight: Service Changed
+ * often arrives twice in a row (for example at the first unlock after an iPhone restart), and
+ * overlapping discoveries used to leave ANCS unsubscribed. */
+static void rediscover_cb(struct ble_npl_event *ev)
+{
+    if (!s.connected || !s.encrypted) return;
+    if (s.step != STEP_IDLE && s.step != STEP_READY) {
+        ble_npl_callout_reset(&rediscover_co, ble_npl_time_ms_to_ticks32(500));
+        return;
+    }
+    ESP_LOGI(TAG, "Rediscovering ANCS");
+    s.step = STEP_IDLE;
+    start_discovery();
+}
+
+static void retry_discovery_later(const char *why)
+{
+    if (ancs_retries >= ANCS_MAX_RETRIES) {
+        ESP_LOGW(TAG, "%s. Gave up after %d tries; it will retry on the next reconnect or service change. "
+                      "If this persists, check Settings > Bluetooth > %s (i) > Share System Notifications.",
+                 why, ANCS_MAX_RETRIES, CONFIG_TETHER_DEVICE_NAME);
+        return;
+    }
+    ancs_retries++;
+    ESP_LOGW(TAG, "%s; retrying in 3 s (%d/%d)", why, ancs_retries, ANCS_MAX_RETRIES);
+    ble_npl_callout_reset(&rediscover_co, ble_npl_time_ms_to_ticks32(3000));
 }
 
 /* ---------- Tether service (board <-> companion app) ----------
@@ -1150,9 +1185,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             ds_len += len;
             try_parse_data_source();
         } else if (h != 0 && h == s.sc_val) {
-            ESP_LOGI(TAG, "Service Changed indication: rediscovering ANCS");
-            s.step = STEP_IDLE;
-            start_discovery();
+            // Debounce: repeated indications just push the restart back. Until then the old
+            // handles may be stale, so stop acting on ANCS events.
+            ESP_LOGI(TAG, "Service Changed indication: rediscovering ANCS in 1 s");
+            s.armed = false;
+            ancs_retries = 0;
+            ble_npl_callout_reset(&rediscover_co, ble_npl_time_ms_to_ticks32(1000));
         }
         return 0;
     }
@@ -1301,6 +1339,7 @@ void app_main(void)
     ble_npl_event_init(&playback_done_event, playback_done_cb, NULL);
 
     ble_npl_callout_init(&req_timeout, nimble_port_get_dflt_eventq(), req_timeout_cb, NULL);
+    ble_npl_callout_init(&rediscover_co, nimble_port_get_dflt_eventq(), rediscover_cb, NULL);
     reset_session();
 
     nimble_port_freertos_init(host_task);
