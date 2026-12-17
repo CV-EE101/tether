@@ -1,0 +1,29 @@
+menu "Tether ANCS test"
+
+    config TETHER_DEVICE_NAME
+        string "Bluetooth name"
+        default "Tether-A"
+
+    config TETHER_LED_GPIO
+        int "LED GPIO number"
+        range 0 33
+        default 2
+
+    config TETHER_LED_ACTIVE_LOW
+        bool "LED is active-low"
+        default n
+
+    config TETHER_BUTTON_GPIO
+        int "Button GPIO (button wired to GND; internal pull-up)"
+        range 0 33
+        default 27
+
+    config TETHER_APP_ID
+        string "Tether app identifier (blank = calibration mode, LED never blinks)"
+        default "com.apple.WebKit.PushBundle.D1793EF8E6F343FB90C835BFC0F4A53B"
+        help
+            The ANCS AppIdentifier that iOS reports for the Tether web app.
+            Leave blank until it has been observed in the log, then set it
+            exactly. Only fresh notifications from this identifier blink the LED.
+
+endmenu

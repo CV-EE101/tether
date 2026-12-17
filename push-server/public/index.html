@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Tether</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Tether">
+  <meta name="theme-color" content="#111111">
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 16px/1.4 -apple-system, system-ui, sans-serif; margin: 0; padding: max(24px, env(safe-area-inset-top)) 20px 40px; background: #111; color: #eee; }
+    h1 { font-size: 24px; margin: 0 0 4px; }
+    p.sub { margin: 0 0 20px; color: #aaa; font-size: 14px; }
+    ul { list-style: none; padding: 0; margin: 0 0 20px; border: 1px solid #333; border-radius: 12px; }
+    li { display: flex; justify-content: space-between; gap: 12px; padding: 12px 14px; border-top: 1px solid #333; }
+    li:first-child { border-top: 0; }
+    .ok { color: #5fd38d; } .bad { color: #ff7b72; } .wait { color: #e3b341; }
+    label { display: block; font-size: 14px; color: #aaa; margin-bottom: 6px; }
+    input { width: 100%; box-sizing: border-box; font: 20px ui-monospace, monospace; letter-spacing: 2px; padding: 12px; border-radius: 10px; border: 1px solid #444; background: #1b1b1b; color: #eee; text-transform: uppercase; }
+    button { width: 100%; margin-top: 12px; padding: 14px; font-size: 17px; font-weight: 600; border: 0; border-radius: 10px; background: #eee; color: #111; }
+    button.secondary { background: #2a2a2a; color: #eee; }
+    #msg { margin-top: 16px; min-height: 1.4em; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <h1>Tether test</h1>
+  <p class="sub">Checkpoint 02: quiet alert to one iPhone</p>
+  <ul>
+    <li><span>Opened from Home Screen</span><span id="s-standalone">…</span></li>
+    <li><span>Notification permission</span><span id="s-permission">…</span></li>
+    <li><span>Service worker</span><span id="s-sw">…</span></li>
+    <li><span>Push subscription</span><span id="s-sub">…</span></li>
+    <li><span>Enrolled with server</span><span id="s-enrolled">…</span></li>
+  </ul>
+  <label for="code">Enrollment code (from the PC)</label>
+  <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20">
+  <button id="enable">Enable alerts</button>
+  <button id="refresh" class="secondary">Refresh status</button>
+  <div id="msg"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

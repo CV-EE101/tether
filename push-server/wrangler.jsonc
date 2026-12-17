@@ -1,0 +1,19 @@
+// Tether Phase 1, checkpoint 02: quiet Web Push to one iPhone.
+// Deploys as its own Worker on workers.dev. It has no routes, so it never
+// touches any domain or DNS record already on the Cloudflare account.
+{
+  "name": "tether-test",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "TETHER_KV",
+      "id": "95e35afa2fb847d1b403cd896d1a3817"
+    }
+  ]
+}

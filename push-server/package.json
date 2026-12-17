@@ -1,0 +1,15 @@
+{
+  "name": "tether-push-test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "send": "node tools/send.mjs"
+  },
+  "dependencies": {
+    "web-push": "^4.0.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.175.0"
+  }
+}

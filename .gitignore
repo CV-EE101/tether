@@ -1,0 +1,19 @@
+# Secrets and local state: never commit
+secrets.local.json
+worker-secrets.tmp.json
+trials.local.csv
+.dev.vars
+
+# Build output
+node_modules/
+.wrangler/
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/dependencies.lock
+firmware/managed_components/
+ios-app/Tether.xcodeproj/
+ios-app/build/
+ios-app/Payload/
+*.ipa
+.DS_Store

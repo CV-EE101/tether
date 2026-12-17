@@ -1,0 +1,66 @@
+# Builds an unsigned Tether.ipa for iloader ("Import IPA"), which signs it with your Apple Account.
+# Runs on GitHub's Xcode 27 macOS runner. macOS minutes count 10x against the free allowance,
+# so it only runs when ios-app/ changes or when started by hand (Actions > Build iOS app > Run workflow).
+name: Build iOS app
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios-app/**"
+      - ".github/workflows/ios-build.yml"
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build (unsigned)
+        working-directory: ios-app
+        run: |
+          set -o pipefail
+          xcodebuild -project Tether.xcodeproj -target Tether -configuration Release -sdk iphoneos \
+            SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Report compiler errors
+        if: failure()
+        working-directory: ios-app
+        run: |
+          if [ -f build.log ]; then
+            grep -E "error:" build.log | sed 's#.*/ios-app/##' | sort -u | head -10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+
+      - name: Package IPA
+        working-directory: ios-app
+        run: |
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/Tether.app Payload/
+          zip -qry "Tether-${GITHUB_SHA::7}.ipa" Payload
+          ls -l Tether-*.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tether-ipa-${{ github.run_number }}
+          path: ios-app/Tether-*.ipa
+          retention-days: 14

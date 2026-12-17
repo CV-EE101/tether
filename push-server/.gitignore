@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+secrets.local.json
+worker-secrets.tmp.json
+trials.local.csv
