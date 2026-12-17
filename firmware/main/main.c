@@ -20,6 +20,7 @@
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_random.h"
 #include "esp_app_desc.h"
 #include "nvs_flash.h"
@@ -964,12 +965,37 @@ static void mute_event_cb(struct ble_npl_event *ev)
     led_play(muted ? PATTERN_MUTE_ON : PATTERN_MUTE_OFF);
 }
 
+static const uint16_t PATTERN_HOLD_HINT[] = { 40, 0 };
+static const uint16_t PATTERN_FORGET[] = { 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 0 };
+static struct ble_npl_event hold_hint_event;
+static struct ble_npl_event forget_event;
+
+static void hold_hint_cb(struct ble_npl_event *ev)
+{
+    ESP_LOGI(TAG, "Holding: release now to toggle mute, keep holding 10 s to forget the paired phone");
+    led_play(PATTERN_HOLD_HINT);
+}
+
+/* Remove every stored pairing so the bracelet can be paired with a different phone.
+ * The button task restarts the board two seconds later. */
+static void forget_cb(struct ble_npl_event *ev)
+{
+    ESP_LOGW(TAG, "FORGET PHONE: deleting all pairings and restarting");
+    led_play(PATTERN_FORGET);
+    if (s.connected) ble_gap_terminate(s.conn, BLE_ERR_REM_USER_CONN_TERM);
+    int rc = ble_store_clear();
+    ESP_LOGW(TAG, "Pairings deleted (rc=%d). Also tap Forget This Device on the old phone.", rc);
+}
+
 /* Button: active-low with internal pull-up, debounced polling.
- * Two presses within DOUBLE_WINDOW_MS = heartbeat. Hold for LONG_PRESS_MS = toggle mute.
+ * Two presses within DOUBLE_WINDOW_MS = heartbeat.
+ * Hold past LONG_PRESS_MS (a tiny blip confirms) and release before FORGET_MS = toggle mute.
+ * Hold for FORGET_MS = forget the paired phone and restart.
  * Every debounced edge is logged so wiring can be checked. */
 #define DEBOUNCE_MS       30
 #define DOUBLE_WINDOW_MS  600
 #define LONG_PRESS_MS     1500
+#define FORGET_MS         10000
 #define POLL_MS           10
 
 static void button_task(void *arg)
@@ -1004,16 +1030,25 @@ static void button_task(void *arg)
                     first_press_ms = now;
                 }
             } else {
+                if (long_fired && down_since_ms >= 0 && now - down_since_ms < FORGET_MS) {
+                    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &mute_event);
+                }
                 down_since_ms = -1;
+                long_fired = false;
             }
         }
         if (stable_down && !long_fired && down_since_ms >= 0 && now - down_since_ms >= LONG_PRESS_MS) {
             long_fired = true;
             first_press_ms = -1;  // a hold is never the first half of a double press
-            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &mute_event);
+            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hold_hint_event);
+        }
+        if (stable_down && long_fired && down_since_ms >= 0 && now - down_since_ms >= FORGET_MS) {
+            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &forget_event);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            esp_restart();
         }
         if (first_press_ms >= 0 && !stable_down && now - first_press_ms > DOUBLE_WINDOW_MS) {
-            ESP_LOGI(TAG, "Single press (ignored; double press sends a heartbeat, hold to mute)");
+            ESP_LOGI(TAG, "Single press (ignored)");
             first_press_ms = -1;
         }
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -1261,6 +1296,8 @@ void app_main(void)
 
     ble_npl_event_init(&press_event, press_event_cb, NULL);
     ble_npl_event_init(&mute_event, mute_event_cb, NULL);
+    ble_npl_event_init(&hold_hint_event, hold_hint_cb, NULL);
+    ble_npl_event_init(&forget_event, forget_cb, NULL);
     ble_npl_event_init(&playback_done_event, playback_done_cb, NULL);
 
     ble_npl_callout_init(&req_timeout, nimble_port_get_dflt_eventq(), req_timeout_cb, NULL);
@@ -1268,6 +1305,6 @@ void app_main(void)
 
     nimble_port_freertos_init(host_task);
     xTaskCreate(button_task, "button", 3072, NULL, 5, NULL);
-    ESP_LOGI(TAG, "Button on GPIO %d (to GND). Double press within %d ms sends a heartbeat; hold 1.5 s to mute.",
+    ESP_LOGI(TAG, "Button on GPIO %d (to GND). Double press within %d ms sends a heartbeat; hold 1.5 s and release to mute; hold 10 s to forget the phone.",
              CONFIG_TETHER_BUTTON_GPIO, DOUBLE_WINDOW_MS);
 }
