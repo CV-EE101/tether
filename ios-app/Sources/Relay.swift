@@ -69,7 +69,9 @@ final class Relay: ObservableObject {
                 BraceletLink.shared.send([BraceletLink.commandRegistered, UInt8(seq & 0xFF), UInt8((seq >> 8) & 0xFF)],
                                          label: "Registered tick")
                 self.lastDelivery = "\(self.short(id)): waiting for partner"
-                self.trackDelivery(id: id, started: started, work: work)
+                // The delivery window starts when the server has the event, not at the press,
+                // so a slow upload (for example right after a restart) isn't counted against it.
+                self.trackDelivery(id: id, pressedAt: started, acceptedAt: Date(), work: work)
             } else if r.httpStatus == 0 && attempt < 3 {
                 // Network trouble: retry with the same ID so the server accepts it only once.
                 self.log.add("Press \(self.short(id)): \(r.error ?? "no response"); retry \(attempt + 1)")
@@ -85,10 +87,10 @@ final class Relay: ObservableObject {
         }
     }
 
-    private func trackDelivery(id: String, started: Date, work: BackgroundWork) {
+    private func trackDelivery(id: String, pressedAt: Date, acceptedAt: Date, work: BackgroundWork) {
         RelayClient.call("GET", "/api/status/\(id)") { r in
             let status = r.body["status"] as? String ?? "unknown"
-            let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
+            let seconds = String(format: "%.1f", Date().timeIntervalSince(pressedAt))
             switch status {
             case "completed":
                 self.log.add("Press \(self.short(id)): partner's bracelet played it (\(seconds) s)")
@@ -106,9 +108,9 @@ final class Relay: ObservableObject {
                 self.sendDelivery(id, status: 2)
                 work.end()
             default:
-                if Date().timeIntervalSince(started) < self.senderWindow {
+                if Date().timeIntervalSince(acceptedAt) < self.senderWindow {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                        self.trackDelivery(id: id, started: started, work: work)
+                        self.trackDelivery(id: id, pressedAt: pressedAt, acceptedAt: acceptedAt, work: work)
                     }
                 } else {
                     self.log.add("Press \(self.short(id)): unconfirmed after \(Int(self.senderWindow)) s")

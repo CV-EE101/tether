@@ -29,6 +29,7 @@ final class BraceletLink: NSObject, ObservableObject {
     static let commandAck: UInt8 = 0x02
     static let commandRegistered: UInt8 = 0x03
     static let commandDelivery: UInt8 = 0x04
+    static let commandHello: UInt8 = 0x05
 
     @Published private(set) var bluetoothState = "Starting"
     @Published private(set) var linkState = "Not connected"
@@ -57,6 +58,8 @@ final class BraceletLink: NSObject, ObservableObject {
             if !subscribed || commandCharacteristic == nil {
                 log.add("Opened: link up but not listening; looking for the Tether service again")
                 p.discoverServices([BraceletLink.serviceUUID])
+            } else {
+                sayHello()
             }
         } else {
             reconnect()
@@ -90,6 +93,12 @@ final class BraceletLink: NSObject, ObservableObject {
         }
         peripheral = nil
         findBracelet()
+    }
+
+    /// Tells the board the app is attached on this connection. Without it the board treats
+    /// presses as undeliverable and may reconnect once to get iOS to relaunch the app.
+    func sayHello() {
+        if isReady { send([BraceletLink.commandHello], label: "Hello") }
     }
 
     func testFlash() {
@@ -197,6 +206,8 @@ extension BraceletLink: CBCentralManagerDelegate {
                     linkState = "Connected"
                     if !subscribed || commandCharacteristic == nil {
                         p.discoverServices([BraceletLink.serviceUUID])
+                    } else {
+                        sayHello()
                     }
                 } else {
                     central.connect(p, options: nil)
@@ -281,6 +292,7 @@ extension BraceletLink: CBPeripheralDelegate {
         subscribed = characteristic.isNotifying && error == nil
         if subscribed {
             log.add("Listening to the bracelet")
+            sayHello()
             Relay.shared.reconcile()
         } else {
             log.add("Could not listen to the bracelet: \(error?.localizedDescription ?? "not notifying")")

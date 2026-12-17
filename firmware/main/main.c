@@ -132,6 +132,7 @@ static void advertise(void);
 static int gap_event(struct ble_gap_event *event, void *arg);
 static void start_discovery(void);
 static void retry_discovery_later(const char *why);
+static void schedule_app_check(void);
 static void send_next_request(void);
 static void tether_alert_matched(uint32_t uid);
 
@@ -419,6 +420,48 @@ static void try_parse_data_source(void)
 
 /* ---------- Notification Source ---------- */
 
+/* Replay-burst guard. After an iPhone restart, the first unlock re-sends everything in
+ * Notification Center as new "added" events (not flagged pre-existing). Real notifications
+ * arrive one at a time, so more than BURST_LIMIT within BURST_WINDOW_MS is treated as a
+ * replay: the queue is cleared and nothing is acted on until BURST_QUIET_MS of quiet.
+ * A genuine alert caught inside a replay is missed (the sender sees "unconfirmed"),
+ * never played late from a stale entry. */
+#define BURST_WINDOW_MS 1000
+#define BURST_LIMIT     5
+#define BURST_QUIET_MS  2000
+
+static int64_t burst_window_start_ms = -100000;
+static int burst_count;
+static int64_t burst_quiet_until_ms;
+static int burst_ignored;
+
+static bool in_replay_burst(void)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    if (now - burst_window_start_ms > BURST_WINDOW_MS) {
+        burst_window_start_ms = now;
+        burst_count = 0;
+    }
+    burst_count++;
+    if (burst_count > BURST_LIMIT) {
+        if (now >= burst_quiet_until_ms) {
+            ESP_LOGW(TAG, "Notification replay burst (iPhone unlocked after a restart?): ignoring until quiet");
+            q_head = q_count = 0;   // drop lookups queued from the start of the burst
+            burst_ignored = 0;
+        }
+        burst_quiet_until_ms = now + BURST_QUIET_MS;
+    }
+    if (now < burst_quiet_until_ms) {
+        burst_ignored++;
+        return true;
+    }
+    if (burst_ignored > 0) {
+        ESP_LOGI(TAG, "Replay burst over: %d notifications ignored", burst_ignored);
+        burst_ignored = 0;
+    }
+    return false;
+}
+
 static void handle_notification_source(const uint8_t *m, uint16_t len)
 {
     if (len < 8) {
@@ -436,6 +479,9 @@ static void handle_notification_source(const uint8_t *m, uint16_t len)
     if (pre) {
         // Pre-existing entries arrive in a burst after subscribing; never act on them.
         ESP_LOGD(TAG, "EVT ADDED (pre-existing) uid=%" PRIu32 " -> ignored", uid);
+        return;
+    }
+    if (in_replay_burst()) {
         return;
     }
     ESP_LOGI(TAG, "EVT ADDED uid=%" PRIu32 " cat=%s count=%u silent=%d important=%d",
@@ -649,6 +695,7 @@ static void next_step(void)
         ESP_LOGI(TAG, "READY: ANCS subscribed and armed. Pre-existing notifications are ignored.");
         ESP_LOGI(TAG, "Mode: %s", CONFIG_TETHER_APP_ID[0] ? "match Tether app identifier" :
                                   "calibration (LED never blinks)");
+        schedule_app_check();
         return;
 
     default:
@@ -719,6 +766,7 @@ static void retry_discovery_later(const char *why)
  *   [0x02][seq u16]                          app received the press (log only)
  *   [0x03][seq u16]                          server accepted the press (one quick tick)
  *   [0x04][event id 8][status u8]            delivery: 1 confirmed, 2 failed, 3 unconfirmed, 4 muted
+ *   [0x05]                                   hello: the app is attached on this connection
  */
 
 static const ble_uuid128_t UUID_TETHER_SVC = BLE_UUID128_INIT(
@@ -736,6 +784,7 @@ static const ble_uuid128_t UUID_TETHER_CMD = BLE_UUID128_INIT(
 #define CMD_APP_ACK        0x02
 #define CMD_REGISTERED     0x03
 #define CMD_DELIVERY       0x04
+#define CMD_HELLO          0x05   /* the app is attached on this connection */
 
 #define OUTCOME_COMPLETED  1
 #define OUTCOME_MUTED      2
@@ -748,7 +797,39 @@ static const ble_uuid128_t UUID_TETHER_CMD = BLE_UUID128_INIT(
 #define DELIVERY_MUTED       4
 
 static uint16_t tether_evt_handle;
-static bool tether_subscribed;
+static bool tether_subscribed;   /* CCCD state (restored from the bond, so not proof the app runs) */
+static bool app_alive;           /* the app said hello on this connection */
+
+/* If the app hasn't said hello some seconds after ANCS is ready (typically: iPhone restarted
+ * and reconnected before its first unlock, so iOS could not relaunch the app), drop the link
+ * once so the iPhone reconnects now that it is unlocked; that reconnect relaunches the app. */
+#define APP_CHECK_MS       10000
+#define KICK_MIN_GAP_MS    (10 * 60 * 1000)
+static struct ble_npl_callout app_check_co;
+static int64_t last_kick_ms = -KICK_MIN_GAP_MS;
+
+static void kick_for_app(const char *why)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    if (!s.connected) return;
+    if (now - last_kick_ms < KICK_MIN_GAP_MS) {
+        ESP_LOGI(TAG, "%s; already reconnected recently, waiting for the app to be opened", why);
+        return;
+    }
+    last_kick_ms = now;
+    ESP_LOGW(TAG, "%s: reconnecting once so iOS can relaunch the companion app", why);
+    ble_gap_terminate(s.conn, BLE_ERR_REM_USER_CONN_TERM);
+}
+
+static void app_check_cb(struct ble_npl_event *ev)
+{
+    if (s.connected && s.encrypted && !app_alive) kick_for_app("Companion app has not attached");
+}
+
+static void schedule_app_check(void)
+{
+    if (!app_alive) ble_npl_callout_reset(&app_check_co, ble_npl_time_ms_to_ticks32(APP_CHECK_MS));
+}
 static bool muted;
 static uint16_t press_seq;
 static uint8_t last_event[16];
@@ -831,7 +912,7 @@ static void playback_done_cb(struct ble_npl_event *ev)
 static void tether_alert_matched(uint32_t uid)
 {
     uint8_t msg[5] = { EVT_CHECK_PENDING, (uint8_t)uid, (uint8_t)(uid >> 8), (uint8_t)(uid >> 16), (uint8_t)(uid >> 24) };
-    if (notify_app(msg, sizeof(msg))) {
+    if (app_alive && notify_app(msg, sizeof(msg))) {
         ESP_LOGI(TAG, "  -> asked the app to fetch pending heartbeats");
     } else if (muted) {
         ESP_LOGI(TAG, "  -> no app and muted: nothing played");
@@ -926,6 +1007,11 @@ static int tether_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ct
         ESP_LOGI(TAG, "Server accepted press seq=%u -> quick tick", len >= 3 ? (unsigned)(cmd[1] | (cmd[2] << 8)) : 0u);
         led_play(PATTERN_REGISTERED);
         return 0;
+    case CMD_HELLO:
+        if (!app_alive) ESP_LOGI(TAG, "Companion app attached");
+        app_alive = true;
+        ble_npl_callout_stop(&app_check_co);
+        return 0;
     case CMD_DELIVERY:
         if (len < 10) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         handle_delivery(cmd);
@@ -978,11 +1064,12 @@ static void press_event_cb(struct ble_npl_event *ev)
     char hex[17];
     id_hex(&msg[7], hex);
 
-    if (!s.connected || !s.encrypted || !tether_subscribed) {
+    if (!s.connected || !s.encrypted || !tether_subscribed || !app_alive) {
         ESP_LOGW(TAG, "DOUBLE PRESS seq=%u id=%s NOT DELIVERED: %s -> fast flicker", press_seq, hex,
                  !s.connected ? "no phone connected" : !s.encrypted ? "link not encrypted" :
-                 "companion app not subscribed");
+                 !tether_subscribed ? "companion app not subscribed" : "companion app not running");
         led_play(PATTERN_FAILED);
+        if (s.connected && s.encrypted && !app_alive) kick_for_app("Press while the app is not attached");
         return;
     }
     if (notify_app(msg, sizeof(msg))) {
@@ -1125,6 +1212,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                  event->disconnect.reason);
         led_set(false);
         tether_subscribed = false;
+        app_alive = false;
+        ble_npl_callout_stop(&app_check_co);
         reset_session();
         advertise();
         return 0;
@@ -1340,6 +1429,7 @@ void app_main(void)
 
     ble_npl_callout_init(&req_timeout, nimble_port_get_dflt_eventq(), req_timeout_cb, NULL);
     ble_npl_callout_init(&rediscover_co, nimble_port_get_dflt_eventq(), rediscover_cb, NULL);
+    ble_npl_callout_init(&app_check_co, nimble_port_get_dflt_eventq(), app_check_cb, NULL);
     reset_session();
 
     nimble_port_freertos_init(host_task);
