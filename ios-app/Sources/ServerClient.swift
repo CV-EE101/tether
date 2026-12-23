@@ -92,6 +92,7 @@ struct RelayResponse {
 enum RelayClient {
     /// Calls the relay. The completion always runs on the main queue.
     static func call(_ method: String, _ path: String, body: [String: Any]? = nil, authorized: Bool = true,
+                     timing: ((String) -> Void)? = nil,
                      completion: @escaping (RelayResponse) -> Void) {
         guard let base = RelaySettings.baseURL(), let url = URL(string: base + path) else {
             completion(RelayResponse(httpStatus: 0, body: [:], error: "server URL not set"))
@@ -110,7 +111,7 @@ enum RelayClient {
             request.setValue("application/json", forHTTPHeaderField: "content-type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             var parsed: [String: Any] = [:]
             if let data = data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -120,7 +121,36 @@ enum RelayClient {
             DispatchQueue.main.async {
                 completion(RelayResponse(httpStatus: status, body: parsed, error: message))
             }
-        }.resume()
+        }
+        if let timing = timing { task.delegate = RequestTiming(report: timing) }
+        task.resume()
+    }
+}
+
+/// Splits one request's time into its network steps, to show where a slow send goes.
+final class RequestTiming: NSObject, URLSessionTaskDelegate {
+    private let report: (String) -> Void
+
+    init(report: @escaping (String) -> Void) {
+        self.report = report
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let t = metrics.transactionMetrics.last else { return }
+        func ms(_ from: Date?, _ to: Date?) -> String {
+            guard let from = from, let to = to else { return "-" }
+            return String(Int(to.timeIntervalSince(from) * 1000))
+        }
+        var parts = [t.isReusedConnection ? "reused connection" : "new connection",
+                     t.isCellular ? "cellular" : "Wi-Fi or other"]
+        parts.append("before start \(ms(metrics.taskInterval.start, t.domainLookupStartDate ?? t.requestStartDate))")
+        parts.append("DNS \(ms(t.domainLookupStartDate, t.domainLookupEndDate))")
+        parts.append("connect \(ms(t.connectStartDate, t.connectEndDate))")
+        parts.append("server \(ms(t.requestEndDate, t.responseStartDate))")
+        parts.append("total \(Int(metrics.taskInterval.duration * 1000)) ms")
+        if metrics.transactionMetrics.count > 1 { parts.append("\(metrics.transactionMetrics.count) attempts") }
+        let line = parts.joined(separator: ", ")
+        DispatchQueue.main.async { self.report(line) }
     }
 }
 

@@ -176,11 +176,51 @@ static uint8_t done_queue[DONE_QUEUE_LEN][8];
 static int done_head, done_count;
 static portMUX_TYPE done_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static void playback_finished(void)
+/* Patterns asked for while a relayed heartbeat is showing wait their turn, so a heartbeat is
+ * never cut short and then reported as played. Guarded by done_mux, like the playback state. */
+#define LED_QUEUE_LEN 4
+typedef struct {
+    const uint16_t *pattern;
+    bool has_id;
+    uint8_t id[8];
+} led_job_t;
+static led_job_t led_queue[LED_QUEUE_LEN];
+static int led_head, led_count;
+
+#define LED_GAP_MS 200
+
+/* Caller holds done_mux. */
+static void led_claim(const led_job_t *job)
 {
+    led_pattern = job->pattern;
+    led_step = 0;
+    playback_active = job->has_id;
+    if (job->has_id) memcpy(playback_id, job->id, 8);
+}
+
+static void led_start(const uint16_t *pattern)
+{
+    led_set(true);
+    esp_timer_start_once(led_timer, (uint64_t)pattern[0] * 1000);
+}
+
+static void led_off_cb(void *arg)
+{
+    if (led_pattern == NULL) { led_set(false); return; }
+    led_step++;
+    if (led_step == 0) { led_start(led_pattern); return; }  // the gap before a queued pattern
+    uint16_t ms = led_pattern[led_step];
+    if (ms != 0) {
+        led_set((led_step % 2) == 0);
+        esp_timer_start_once(led_timer, (uint64_t)ms * 1000);
+        return;
+    }
+    led_set(false);
+
     bool post = false;
+    const uint16_t *next = NULL;
     taskENTER_CRITICAL(&done_mux);
-    if (playback_active) {
+    if (playback_active) {  // the heartbeat ran to its end
         playback_active = false;
         if (done_count < DONE_QUEUE_LEN) {
             memcpy(done_queue[(done_head + done_count) % DONE_QUEUE_LEN], playback_id, 8);
@@ -188,41 +228,59 @@ static void playback_finished(void)
         }
         post = true;
     }
+    led_pattern = NULL;
+    if (led_count > 0) {
+        led_claim(&led_queue[led_head]);
+        next = led_pattern;
+        led_head = (led_head + 1) % LED_QUEUE_LEN;
+        led_count--;
+    }
     taskEXIT_CRITICAL(&done_mux);
     if (post) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &playback_done_event);
-}
-
-static void playback_start(const uint8_t *id)
-{
-    taskENTER_CRITICAL(&done_mux);
-    memcpy(playback_id, id, 8);
-    playback_active = true;
-    taskEXIT_CRITICAL(&done_mux);
-}
-
-static void led_off_cb(void *arg)
-{
-    if (led_pattern == NULL) { led_set(false); return; }
-    led_step++;
-    uint16_t ms = led_pattern[led_step];
-    if (ms == 0) {
-        led_pattern = NULL;
-        led_set(false);
-        playback_finished();
-        return;
+    if (next != NULL) {
+        led_step = -1;  // dark for a moment, so two patterns don't read as one
+        esp_timer_start_once(led_timer, LED_GAP_MS * 1000);
     }
-    led_set((led_step % 2) == 0);
-    esp_timer_start_once(led_timer, (uint64_t)ms * 1000);
+}
+
+/* Stops whatever is showing and drops what is waiting. None of it is reported as played. */
+static void led_cancel(void)
+{
+    esp_timer_stop(led_timer);
+    taskENTER_CRITICAL(&done_mux);
+    playback_active = false;
+    led_pattern = NULL;
+    led_count = 0;
+    taskEXIT_CRITICAL(&done_mux);
+    led_set(false);
+}
+
+/* id is set for a relayed heartbeat: it reports "completed" once its whole pattern has run. */
+static void led_play_id(const uint16_t *pattern, const uint8_t *id)
+{
+    led_job_t job = { .pattern = pattern, .has_id = id != NULL };
+    if (id != NULL) memcpy(job.id, id, 8);
+
+    bool wait;
+    taskENTER_CRITICAL(&done_mux);
+    wait = playback_active;
+    if (wait && led_count < LED_QUEUE_LEN) {
+        led_queue[(led_head + led_count) % LED_QUEUE_LEN] = job;
+        led_count++;
+    }
+    taskEXIT_CRITICAL(&done_mux);
+    if (wait) return;
+
+    esp_timer_stop(led_timer);
+    taskENTER_CRITICAL(&done_mux);
+    led_claim(&job);
+    taskEXIT_CRITICAL(&done_mux);
+    led_start(pattern);
 }
 
 static void led_play(const uint16_t *pattern)
 {
-    esp_timer_stop(led_timer);
-    playback_finished();  // a heartbeat cut short by another pattern still counts as played
-    led_pattern = pattern;
-    led_step = 0;
-    led_set(true);
-    esp_timer_start_once(led_timer, (uint64_t)pattern[0] * 1000);
+    led_play_id(pattern, NULL);
 }
 
 static void led_flash_once(void)
@@ -938,6 +996,9 @@ static void tether_alert_matched(uint32_t uid)
     }
 }
 
+/* The heartbeat pattern takes 650 ms, so one with less time left would finish after expiry. */
+#define MIN_PLAY_MS 700
+
 static void handle_play(const uint8_t *cmd, uint16_t len)
 {
     const uint8_t *id = &cmd[1];
@@ -952,7 +1013,7 @@ static void handle_play(const uint8_t *cmd, uint16_t len)
         send_play_result(id, OUTCOME_DUPLICATE);
         return;
     }
-    if (remaining == 0) {
+    if (remaining < MIN_PLAY_MS) {
         ESP_LOGI(TAG, "PLAY %s expired -> not played", hex);
         history_add(id, OUTCOME_EXPIRED);
         send_play_result(id, OUTCOME_EXPIRED);
@@ -966,8 +1027,7 @@ static void handle_play(const uint8_t *cmd, uint16_t len)
     }
     ESP_LOGI(TAG, "PLAY %s pattern %u (%u ms left) -> HEARTBEAT", hex, pattern, remaining);
     history_add(id, OUTCOME_COMPLETED);
-    led_play(PATTERN_HEARTBEAT);  // reports any heartbeat it interrupts, under that one's ID
-    playback_start(id);           // this one is reported as completed when its pattern ends
+    led_play_id(PATTERN_HEARTBEAT, id);  // reported as completed when its pattern ends
 }
 
 static void handle_delivery(const uint8_t *cmd)
@@ -1098,6 +1158,7 @@ static void press_event_cb(struct ble_npl_event *ev)
 static void mute_event_cb(struct ble_npl_event *ev)
 {
     muted = !muted;
+    if (muted) led_cancel();
     ESP_LOGI(TAG, "MUTE %s", muted ? "ON (heartbeats are consumed without playing)" : "OFF");
     led_play(muted ? PATTERN_MUTE_ON : PATTERN_MUTE_OFF);
 }
@@ -1118,6 +1179,7 @@ static void hold_hint_cb(struct ble_npl_event *ev)
 static void forget_cb(struct ble_npl_event *ev)
 {
     ESP_LOGW(TAG, "FORGET PHONE: deleting all pairings and restarting");
+    led_cancel();
     led_play(PATTERN_FORGET);
     if (s.connected) ble_gap_terminate(s.conn, BLE_ERR_REM_USER_CONN_TERM);
     int rc = ble_store_clear();
@@ -1144,6 +1206,7 @@ static void button_task(void *arg)
     int64_t first_press_ms = -1;
     int64_t down_since_ms = -1;
     bool long_fired = false;
+    bool second_down = false;
 
     for (;;) {
         bool raw = gpio_get_level(pin) == 0;
@@ -1162,7 +1225,7 @@ static void button_task(void *arg)
                 long_fired = false;
                 if (first_press_ms >= 0 && now - first_press_ms <= DOUBLE_WINDOW_MS) {
                     first_press_ms = -1;
-                    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &press_event);
+                    second_down = true;  // sent on release, unless it turns into a hold
                 } else {
                     first_press_ms = now;
                 }
@@ -1170,6 +1233,10 @@ static void button_task(void *arg)
                 if (long_fired && down_since_ms >= 0 && now - down_since_ms < FORGET_MS) {
                     ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &mute_event);
                 }
+                if (second_down && !long_fired) {
+                    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &press_event);
+                }
+                second_down = false;
                 down_since_ms = -1;
                 long_fired = false;
             }

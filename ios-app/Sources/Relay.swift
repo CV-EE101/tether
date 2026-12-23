@@ -43,7 +43,7 @@ final class Relay: ObservableObject {
 
     private func sendDelivery(_ id: String, status: UInt8) {
         guard let idBytes = Relay.bytes(fromHex: id) else { return }
-        BraceletLink.shared.send([BraceletLink.commandDelivery] + idBytes + [status], label: "Delivery result")
+        BraceletLink.shared.sendResult([BraceletLink.commandDelivery] + idBytes + [status])
     }
 
     // MARK: - Sending
@@ -61,7 +61,8 @@ final class Relay: ObservableObject {
     }
 
     private func postEvent(id: String, seq: Int, attempt: Int, started: Date, work: BackgroundWork) {
-        RelayClient.call("POST", "/api/events", body: ["id": id, "pattern": 1]) { r in
+        RelayClient.call("POST", "/api/events", body: ["id": id, "pattern": 1],
+                         timing: { self.log.add("Press \(self.short(id)) upload: \($0)") }) { r in
             if r.ok, r.body["accepted"] as? Bool == true {
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
                 let push = r.body["pushStatus"] as? Int ?? 0
@@ -148,7 +149,9 @@ final class Relay: ObservableObject {
                 guard let id = event["id"] as? String, let idBytes = Relay.bytes(fromHex: id) else { continue }
                 let pattern = UInt8(clamping: event["pattern"] as? Int ?? 1)
                 let remaining = UInt16(clamping: max(0, event["remainingMs"] as? Int ?? 0))
-                self.log.add("Heartbeat \(self.short(id)) fetched in \(ms) ms, \(remaining) ms left: playing")
+                // Events live 30 s on the server, so this is how long the alert took to get here.
+                let age = String(format: "%.1f", Double(30_000 - Int(remaining)) / 1000)
+                self.log.add("Heartbeat \(self.short(id)) fetched in \(ms) ms, \(age) s after the server got it: playing")
                 self.awaitingResults.insert(id)
                 BraceletLink.shared.send([BraceletLink.commandPlay] + idBytes +
                                          [pattern, UInt8(remaining & 0xFF), UInt8(remaining >> 8)],

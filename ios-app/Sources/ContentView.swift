@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var pairingMessage = ""
     @State private var paired = RelaySettings.isPaired
     @State private var deviceId = RelaySettings.deviceId
+    @State private var confirmForget = false
 
     var body: some View {
         NavigationStack {
@@ -22,6 +23,13 @@ struct ContentView: View {
                     row("Last send", relay.lastDelivery)
                     Button("Reconnect") { link.reconnect() }
                     Button("Test flash on bracelet") { link.testFlash() }
+                    Button("Forget bracelet", role: .destructive) { confirmForget = true }
+                        .confirmationDialog("Forget this bracelet?", isPresented: $confirmForget,
+                                            titleVisibility: .visible) {
+                            Button("Forget bracelet", role: .destructive) { link.forgetBracelet() }
+                        } message: {
+                            Text("Unplug it first. The server pairing stays.")
+                        }
                 }
 
                 Section {
