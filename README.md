@@ -36,7 +36,7 @@ app identifier is known; set it in `sdkconfig.board_b`.
 
 Button: GPIO 27 to GND (internal pull-up). LED: GPIO 2, active-high.
 
-Button and LED (firmware tether-11, app 0.2.3 or later):
+Button and LED (firmware tether-12, app 0.2.5 or later):
 
 | Pattern | Meaning |
 |---|---|
@@ -46,6 +46,8 @@ Button and LED (firmware tether-11, app 0.2.3 or later):
 | fast flicker | your press could not be delivered |
 | one long flash / three short | mute on / mute off (hold 1.5 s until a tiny blip, then release) |
 | long fast flicker, then restart | forgot the paired phone (hold 10 s) |
+
+In the app, **Forget bracelet** makes the phone drop the bracelet it remembers.
 
 Moving a bracelet to a different phone: hold its button 10 s, tap **Forget This Device** for it in
 the old phone's Bluetooth settings, then `node tools/device.mjs revoke B` and

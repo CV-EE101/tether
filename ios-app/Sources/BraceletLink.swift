@@ -39,7 +39,10 @@ final class BraceletLink: NSObject, ObservableObject {
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var commandCharacteristic: CBCharacteristic?
-    private var lastPressKey = ""
+    private var lastPressID = ""
+    /// Delivery results that found the bracelet away, kept for the next hello.
+    private var heldResults: [(bytes: [UInt8], at: Date)] = []
+    private let holdWindow: TimeInterval = 15
     private let log = EventLog.shared
 
     private override init() {
@@ -99,7 +102,40 @@ final class BraceletLink: NSObject, ObservableObject {
     /// Tells the board the app is attached on this connection. Without it the board treats
     /// presses as undeliverable and may reconnect once to get iOS to relaunch the app.
     func sayHello() {
-        if isReady { send([BraceletLink.commandHello], label: "Hello") }
+        guard isReady else { return }
+        send([BraceletLink.commandHello], label: "Hello")
+        sendHeldResults()
+    }
+
+    /// Sends a delivery result now, or holds it briefly if the bracelet is away.
+    func sendResult(_ bytes: [UInt8]) {
+        if !send(bytes, label: "Delivery result") {
+            heldResults.append((bytes, Date()))
+        }
+    }
+
+    private func sendHeldResults() {
+        let held = heldResults
+        heldResults = []
+        // An old result is dropped: blinks long after the press would be misleading.
+        for item in held where Date().timeIntervalSince(item.at) < holdWindow {
+            log.add("Sending a held delivery result")
+            sendResult(item.bytes)
+        }
+    }
+
+    /// Drops the remembered bracelet so this phone can be moved to another one.
+    func forgetBracelet() {
+        let old = peripheral
+        peripheral = nil
+        commandCharacteristic = nil
+        subscribed = false
+        heldResults = []
+        UserDefaults.standard.removeObject(forKey: BraceletLink.savedPeripheralKey)
+        central.stopScan()
+        if let p = old { central.cancelPeripheralConnection(p) }
+        linkState = "Forgotten"
+        log.add("Bracelet forgotten. Unplug it and remove it in Settings > Bluetooth, pair the new one there, then tap Reconnect.")
     }
 
     func testFlash() {
@@ -170,11 +206,10 @@ final class BraceletLink: NSObject, ObservableObject {
         switch type {
         case BraceletLink.eventPress where b.count >= 15:
             let seq = Int(b[1]) | (Int(b[2]) << 8)
-            let uptime = Int(b[3]) | (Int(b[4]) << 8) | (Int(b[5]) << 16) | (Int(b[6]) << 24)
-            let key = "\(seq)-\(uptime)"
-            guard key != lastPressKey else { return }
-            lastPressKey = key
+            // The event ID is random, so it stays unique across bracelet restarts.
             let id = Relay.hex(Array(b[7..<15]))
+            guard id != lastPressID else { return }
+            lastPressID = id
             let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
             lastPress = "seq \(seq) at \(time) (\(appStateName))"
             send([BraceletLink.commandAck, UInt8(seq & 0xFF), UInt8((seq >> 8) & 0xFF)], label: "Receipt")
@@ -246,18 +281,24 @@ extension BraceletLink: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         linkState = "Connected"
         log.add("Connected to bracelet (\(appStateName))")
         peripheral.discoverServices([BraceletLink.serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         log.add("Connect failed: \(error?.localizedDescription ?? "unknown"); retrying")
         central.connect(peripheral, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
+        guard peripheral === self.peripheral else { return }
         subscribed = false
         commandCharacteristic = nil
         linkState = "Waiting for bracelet"
